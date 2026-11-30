@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Polymarket 5m Signals
-Open + Now = Chainlink via Polymarket RTDS (wss://ws-live-data.polymarket.com)
+Open + Now = Chainlink via authenticated Polymarket PolyBolt TWAP60
 Signals are produced ONLY from fresh Chainlink ticks (that is what Polymarket settles on).
-If the Chainlink feed goes stale the coin is paused and the websocket is reconnected automatically.
+If the Chainlink TWAP60 feed goes stale the coin is paused and PolyBolt reconnects automatically.
 """
 
 import os
@@ -343,20 +343,6 @@ def twap_last_seconds(series, seconds: float = 60.0) -> Optional[float]:
     t_end = series[-1][0]
     pts = [p for t, p in series if t >= t_end - seconds]
     return sum(pts) / len(pts) if pts else None
-
-
-def local_twap(symbol: str, t_end_unix: float, span: float = 60.0) -> Optional[float]:
-    """Mean of the Chainlink ticks in [t_end - span, t_end): the rule Polymarket uses for the price to beat and the final price."""
-    try:
-        pts = [px for t, px in (cl_hist.get(symbol) or ()) if t_end_unix - span <= t < t_end_unix]
-        if len(pts) < 15:
-            return None
-        times = [t for t, px in (cl_hist.get(symbol) or ()) if t_end_unix - span <= t < t_end_unix]
-        if times[0] > t_end_unix - span + 12 or times[-1] < t_end_unix - 8:
-            return None
-        return sum(pts) / len(pts)
-    except Exception:
-        return None
 
 
 def twap_final_minute(series, secs: int = WINDOW_SECONDS) -> Optional[float]:
@@ -2427,171 +2413,124 @@ def _vol_payload() -> dict:
             "coins": coins, "events": [_vol_event_view(e) for e in vol_events[:30]]}
 
 
-# ====================== RTDS Chainlink ======================
-RTDS_URL = "wss://ws-live-data.polymarket.com"
-cl_hist: Dict[str, deque] = {}     # symbol -> (unix ts, chainlink price), kept to rebuild the 60 s TWAP that Polymarket uses
-twap_hist: Dict[str, deque] = {}   # symbol -> (unix ts, official Chainlink 60 s TWAP), one tick per second
+# ====================== Polymarket PolyBolt Chainlink TWAP60 ======================
+# RTDS price topics were retired on 2026-11-30. Use the authenticated PolyBolt
+# reference-price stream and the official Chainlink 60-second TWAP.
+POLYBOLT_URL = "wss://ws-live-v2.polymarket.com/ws"  # used by the SDK
+CHAINLINK_API_KEY = os.getenv("CHAINLINK_API_KEY", "").strip()
+POLYBOLT_ON = bool(os.getenv("POLYMARKET_PRIVATE_KEY", "").strip() and CHAINLINK_API_KEY)
+pb_diag = {
+    "on": POLYBOLT_ON, "connected": False, "authed": False,
+    "msgs": 0, "twap_msgs": 0, "spot_msgs": 0, "last": 0.0,
+    "error": None, "reconnects": 0,
+}
 twap_diag = {"msgs": 0, "last": 0.0, "symbols": set()}
-OPEN_TWAP_SETTLE_SEC = float(os.getenv("OPEN_TWAP_SETTLE_SEC", "2"))   # the official TWAP tick is exact: use it as soon as it is there
-OPEN_TWAP_WAIT = float(os.getenv("OPEN_TWAP_WAIT", "12"))              # wait this long for it before falling back to our own mean
-OPEN_SETTLE_SEC = float(os.getenv("OPEN_SETTLE_SEC", "15"))        # show / use the open only this long after the window start ...
-OPEN_STABLE_SEC = float(os.getenv("OPEN_STABLE_SEC", "6"))         # ... and only when Polymarket's number has not changed for this long
-OPEN_FALLBACK_SEC = float(os.getenv("OPEN_FALLBACK_SEC", "40"))    # Polymarket silent for this long -> use our own 60 s TWAP (marked ≈)
-OPEN_REFRESH_UNTIL = float(os.getenv("OPEN_REFRESH_UNTIL", "120")) # keep asking Polymarket (slowly) until this second, to catch corrections
-open_debug: deque = deque(maxlen=300)
-CL_FRESH_SEC = 15.0           # Chainlink tick older than this = stale -> coin is paused (no signals)
-RTDS_DEAD_SEC = 15.0          # no Chainlink price at all for this long -> reconnect
-RTDS_SYMBOL_DEAD_SEC = 30.0   # a coin that was updating and then went silent this long -> reconnect
-live_chainlink_ts: Dict[str, float] = {}   # symbol -> time.monotonic() of the last tick
+OPEN_TWAP_SETTLE_SEC = float(os.getenv("OPEN_TWAP_SETTLE_SEC", "2"))
+OPEN_TWAP_WAIT = float(os.getenv("OPEN_TWAP_WAIT", "12"))
+OPEN_FALLBACK_SEC = float(os.getenv("OPEN_FALLBACK_SEC", "40"))
+OPEN_REFRESH_UNTIL = float(os.getenv("OPEN_REFRESH_UNTIL", "120"))
+CL_FRESH_SEC = 15.0
+RTDS_DEAD_SEC = 30.0
+RTDS_SYMBOL_DEAD_SEC = 45.0
+live_chainlink_ts: Dict[str, float] = {}
 diag: dict = {"rtds_reconnects": 0, "last_reconnect": "", "last_reconnect_at": None,
-              "calib": {"exact": 0, "own_ticks": 0, "dropped": 0}}
-
-
-# ====================== PolyBolt: Polymarket's new authenticated price stream ======================
-# The old public RTDS price topics are being retired. PolyBolt carries the same Chainlink prices and the official 60 s TWAP
-# for all seven coins, but needs the CLOB API credentials (set them as environment variables in Render, never in the code):
-#   POLYMARKET_API_KEY, POLYMARKET_API_SECRET, POLYMARKET_API_PASSPHRASE
-PB_KEY = os.getenv("POLYMARKET_API_KEY", "").strip()
-PB_SECRET = os.getenv("POLYMARKET_API_SECRET", "").strip()
-PB_PASS = os.getenv("POLYMARKET_API_PASSPHRASE", "").strip()
-POLYBOLT_ON = bool(PB_KEY and PB_SECRET and PB_PASS)
-PB_URL = os.getenv("POLYBOLT_URL", "wss://ws-live-v2.polymarket.com/ws")
-pb_diag = {"on": POLYBOLT_ON, "connected": False, "authed": False, "msgs": 0, "twap_msgs": 0, "spot_msgs": 0, "last": 0.0, "error": None, "reconnects": 0}
-PB_SPOT_COINS = {"BTC", "ETH", "SOL", "XRP", "DOGE", "BNB"}      # price.crypto has no HYPE; its TWAP channel has all seven
-
-
-def _pb_scrub(text: str) -> str:
-    for secret in (PB_KEY, PB_SECRET, PB_PASS):
-        if secret:
-            text = text.replace(secret, "***")
-    return text
-
-
-async def polybolt_session():
-    async with websockets.connect(PB_URL, open_timeout=10, close_timeout=5) as ws:
-        pb_diag["connected"] = True
-        await ws.send(json.dumps({"op": "auth", "rid": "a1", "auth": {"apiKey": PB_KEY, "secret": PB_SECRET, "passphrase": PB_PASS}}))
-        authed = False
-        deadline = time.monotonic() + 15
-        while not authed:
-            raw = await asyncio.wait_for(ws.recv(), timeout=max(0.5, deadline - time.monotonic()))
-            m_ = json.loads(raw)
-            if m_.get("op") == "authed":
-                authed = True
-            elif m_.get("op") == "error":
-                raise RuntimeError(f"PolyBolt auth refused: {m_.get('code')}")
-        pb_diag["authed"] = True
-        subs = []
-        for usdt_ in SYMBOLS:
-            coin = usdt_.replace("USDT", "").lower()
-            subs.append({"channel": "price.crypto.twap", "filter": {"symbol": coin + "usd", "window_seconds": 60}})
-            if coin.upper() in PB_SPOT_COINS:
-                subs.append({"channel": "price.crypto", "filter": {"symbol": coin + "usd"}})
-        await ws.send(json.dumps({"op": "subscribe", "rid": "s1", "subscriptions": subs[:64]}))
-        logger.info(f"PolyBolt authenticated, {len(subs)} subscriptions")
-        last = time.monotonic()
-        while True:
-            try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
-            except asyncio.TimeoutError:
-                if time.monotonic() - last > 45:
-                    raise RuntimeError("PolyBolt silent for 45s")
-                continue
-            last = time.monotonic()
-            pb_diag["msgs"] += 1
-            pb_diag["last"] = time.time()
-            m_ = json.loads(raw)
-            op = m_.get("op")
-            if op:
-                if op == "error":
-                    pb_diag["error"] = _pb_scrub(str(m_.get("code") or m_)[:120])
-                    logger.warning(f"PolyBolt error: {pb_diag['error']}")
-                continue
-            ch = m_.get("channel")
-            payload = m_.get("payload") or {}
-            if ch == "price.crypto.twap":
-                handle_twap({"payload": payload})
-                pb_diag["twap_msgs"] += 1
-            elif ch == "price.crypto":
-                sym = str(payload.get("symbol") or "").lower()
-                usdt_ = (sym[:-3].upper() + "USDT") if sym.endswith("usd") else None
-                if usdt_ not in SYMBOLS:
-                    continue
-                rows = payload.get("data") if isinstance(payload.get("data"), list) else [payload]
-                h_ = cl_hist.setdefault(usdt_, deque(maxlen=2400))
-                for r in rows:
-                    v = _num(r.get("full_accuracy_value") if r.get("full_accuracy_value") not in (None, "") else r.get("value")) if isinstance(r, dict) else None
-                    t = _ts_sec(r.get("timestamp")) if isinstance(r, dict) else None
-                    if v is None or t is None:
-                        continue
-                    if not h_ or t >= h_[-1][0] + 0.3:
-                        h_.append((t, v))
-                    if not m_.get("snapshot"):
-                        live_chainlink[usdt_] = v
-                        live_chainlink_ts[usdt_] = time.monotonic()
-                pb_diag["spot_msgs"] += 1
-
-
-async def polybolt_loop():
-    delay = 3.0
-    while True:
+              "polybolt_reconnects": 0, "last_polybolt_error": ""}
+cl_hist: Dict[str, deque] = {}
+twap_hist: Dict[str, deque] = {}
+def _sdk_ts_seconds(value) -> Optional[float]:
+    """Convert SDK datetime or Unix timestamp (seconds/milliseconds) to Unix seconds."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.timestamp()
+    try:
+        x = float(value)
+        return x / 1000.0 if x > 1e11 else x
+    except Exception:
         try:
-            await polybolt_session()
-            delay = 3.0
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            pb_diag["connected"] = pb_diag["authed"] = False
-            pb_diag["error"] = _pb_scrub(repr(e))[:150]
-            pb_diag["reconnects"] += 1
-            logger.warning(f"PolyBolt reconnect in {delay:.0f}s: {pb_diag['error']}")
-        await asyncio.sleep(delay)
-        delay = min(delay * 2, 60.0)
+            return value.timestamp()
+        except Exception:
+            return None
 
 
-def _num(v) -> Optional[float]:
-    """Price from a string / number; legacy TWAP frames carry an E18 fixed-point integer, the new ones a plain decimal."""
-    try:
-        x = float(v)
-    except Exception:
+def _sdk_get(obj, key, default=None):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _polybolt_symbol(symbol: str) -> Optional[str]:
+    """Map PolyBolt canonical symbols (btcusd) to this app's BTCUSDT keys."""
+    s = str(symbol or "").lower().replace("/", "")
+    if s.endswith("usdt"):
+        coin = s[:-4]
+    elif s.endswith("usd"):
+        coin = s[:-3]
+    else:
         return None
-    if x > 1e12 and "." not in str(v):
-        x /= 1e18
-    return x if x > 0 else None
+    key = coin.upper() + "USDT"
+    return key if key in SYMBOLS else None
 
 
-def _ts_sec(v) -> Optional[float]:
+def _store_chainlink_twap(symbol: str, value, timestamp, *, live: bool) -> bool:
+    usdt = _polybolt_symbol(symbol)
     try:
-        x = float(v)
+        price = float(value)
     except Exception:
-        return None
-    return x / 1000.0 if x > 1e11 else x
+        return False
+    ts = _sdk_ts_seconds(timestamp)
+    if usdt is None or price <= 0 or ts is None:
+        return False
+
+    h = twap_hist.setdefault(usdt, deque(maxlen=1800))
+    if not h or ts > h[-1][0] + 1e-6:
+        h.append((ts, price))
+    # Keep the same official source in the rolling history. This history is
+    # diagnostic/fallback context only; the live value itself is always TWAP60.
+    ch = cl_hist.setdefault(usdt, deque(maxlen=2400))
+    if not ch or ts > ch[-1][0] + 1e-6:
+        ch.append((ts, price))
+
+    twap_diag["msgs"] += 1
+    twap_diag["last"] = time.time()
+    twap_diag["symbols"].add(usdt)
+    if live:
+        live_chainlink[usdt] = price
+        live_chainlink_ts[usdt] = time.monotonic()
+    return True
 
 
-def handle_twap(msg: dict):
-    try:
-        payload = msg.get("payload") or {}
-        sym = str(payload.get("symbol") or "").lower().replace("/", "")
-        coin = sym[:-4] if sym.endswith("usdt") else (sym[:-3] if sym.endswith("usd") else sym)
-        usdt = coin.upper() + "USDT"
-        if usdt not in SYMBOLS:
-            return
-        rows = payload.get("data") if isinstance(payload.get("data"), list) else [payload]
-        h = twap_hist.setdefault(usdt, deque(maxlen=1800))
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            v = _num(r.get("full_accuracy_value") if r.get("full_accuracy_value") not in (None, "") else r.get("value"))
-            t = _ts_sec(r.get("timestamp"))
-            if v is None or t is None:
-                continue
-            if not h or t > h[-1][0] + 1e-6:
-                h.append((t, v))
-        twap_diag["msgs"] += 1
-        twap_diag["last"] = time.time()
-        twap_diag["symbols"].add(usdt)
-    except Exception as e:
-        logger.debug(f"twap parse: {e}")
+def handle_polybolt_twap_event(event) -> int:
+    """Apply a PolyBolt SDK snapshot/update; returns the number of valid points."""
+    payload = _sdk_get(event, "payload", {}) or {}
+    symbol = _sdk_get(payload, "symbol", "")
+    event_type = str(_sdk_get(event, "type", "") or "").lower()
+    count = 0
+
+    if event_type in ("subscribe", "snapshot"):
+        # Seed history from the server snapshot. Only use its latest point as
+        # live if it is genuinely recent; subsequent updates refresh freshness.
+        rows = _sdk_get(payload, "data", ()) or ()
+        for point in rows:
+            ts = _sdk_get(point, "timestamp")
+            val = _sdk_get(point, "value")
+            is_recent = (_sdk_ts_seconds(ts) is not None and
+                         abs(time.time() - _sdk_ts_seconds(ts)) <= CL_FRESH_SEC)
+            if _store_chainlink_twap(symbol, val, ts, live=is_recent):
+                count += 1
+    else:
+        ts = _sdk_get(payload, "timestamp")
+        val = _sdk_get(payload, "full_accuracy_value")
+        if val in (None, ""):
+            val = _sdk_get(payload, "value")
+        if _store_chainlink_twap(symbol, val, ts, live=True):
+            count += 1
+
+    if count:
+        pb_diag["msgs"] += 1
+        pb_diag["twap_msgs"] += 1
+        pb_diag["last"] = time.time()
+    return count
 
 
 def twap_at(symbol: str, t_unix: float, tol: float = 2.0) -> Optional[float]:
@@ -2613,106 +2552,74 @@ def twap_last(symbol: str, max_age: float = 6.0) -> Optional[float]:
     return None
 
 
-async def rtds_session():
-    """One websocket session. Raises (-> reconnect) when the connection is dead OR silently stopped sending prices."""
-    async with websockets.connect(RTDS_URL, ping_interval=None, close_timeout=5, open_timeout=10) as ws:
-        # one subscription for ALL chainlink symbols (no filters) - most reliable
-        subs = [{"topic": "crypto_prices_chainlink", "type": "*", "filters": ""}]
-        await ws.send(json.dumps({"action": "subscribe", "subscriptions": subs}))
-        logger.info("RTDS subscribed to Chainlink prices")
-        # the official 60 s Chainlink TWAP (what Polymarket uses for the price to beat). Separate messages, so that if this
-        # topic is ever refused it cannot break the price subscription above.
-        try:
-            await ws.send(json.dumps({"action": "subscribe", "subscriptions": [{"topic": "crypto_prices_twap_sixty", "type": "*", "filters": ""}]}))
-            per_sym = [{"topic": "crypto_prices_twap_sixty", "type": "*", "filters": json.dumps({"symbol": cl})}
-                       for usdt_, cl in CHAINLINK_SYM.items() if usdt_ in SYMBOLS]
-            if per_sym:
-                await ws.send(json.dumps({"action": "subscribe", "subscriptions": per_sym}))
-            logger.info("RTDS subscribed to the 60 s Chainlink TWAP")
-        except Exception as e:
-            logger.warning(f"RTDS twap subscribe failed: {e}")
+async def polybolt_session():
+    """Authenticated Chainlink TWAP60 stream using the official Polymarket SDK."""
+    if not POLYMARKET_PRIVATE_KEY:
+        raise RuntimeError("POLYMARKET_PRIVATE_KEY is required for PolyBolt")
+    if not CHAINLINK_API_KEY:
+        raise RuntimeError("CHAINLINK_API_KEY is required for Chainlink PolyBolt prices")
 
-        t_conn = time.monotonic()
-        last_ping = t_conn
-        last_data = t_conn          # last time a real Chainlink PRICE arrived (PONG does not count)
+    from polymarket import AsyncSecureClient
+    from polymarket.streams import CryptoTwapPriceSpec
+
+    wallet = LIVE_WALLET
+    if not wallet:
+        from eth_account import Account
+        wallet = Account.from_key(POLYMARKET_PRIVATE_KEY).address
+
+    client = await asyncio.wait_for(
+        AsyncSecureClient.create(private_key=POLYMARKET_PRIVATE_KEY, wallet=wallet),
+        timeout=30,
+    )
+    symbols = [s.replace("USDT", "").lower() + "usd" for s in SYMBOLS]
+    spec = CryptoTwapPriceSpec(
+        symbols=symbols,
+        provider="chainlink",
+        provider_api_key=CHAINLINK_API_KEY,
+    )
+
+    logger.info("PolyBolt subscribing to official Chainlink TWAP60 for %s", ",".join(symbols))
+    async with await client.subscribe(spec) as stream:
+        pb_diag["connected"] = True
+        pb_diag["authed"] = True
+        pb_diag["error"] = None
+        iterator = stream.__aiter__()
+        last_update = time.monotonic()
         while True:
             try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                event = await asyncio.wait_for(iterator.__anext__(), timeout=20.0)
             except asyncio.TimeoutError:
-                raw = None
-            now = time.monotonic()
+                raise RuntimeError("PolyBolt TWAP60 stream silent for 20s")
+            except StopAsyncIteration:
+                raise RuntimeError("PolyBolt TWAP60 stream ended")
 
-            if now - last_ping >= 5.0:
-                await asyncio.wait_for(ws.send("PING"), timeout=5.0)
-                last_ping = now
-
-            # watchdogs: a socket can stay "open" while the data stream is dead
-            if now - last_data > RTDS_DEAD_SEC:
-                raise RuntimeError(f"no Chainlink prices for {now - last_data:.0f}s")
-            for sym, ts in list(live_chainlink_ts.items()):
-                if now - max(ts, t_conn) > RTDS_SYMBOL_DEAD_SEC:
-                    raise RuntimeError(f"{sym} silent for {now - max(ts, t_conn):.0f}s")
-
-            if raw is None or raw == "PONG":
-                continue
-            try:
-                msg = json.loads(raw)
-            except Exception:
-                continue
-            if not isinstance(msg, dict):
-                continue
-            topic = msg.get("topic") or ""
-            if "twap" in topic:
-                handle_twap(msg)
-                continue
-            if "chainlink" not in topic:
-                continue
-            payload = msg.get("payload") or {}
-            sym = (payload.get("symbol") or "").lower()
-            val = payload.get("value")
-            if val is None and isinstance(payload.get("data"), list) and payload["data"]:
-                val = payload["data"][-1].get("value")  # initial snapshot
-            if val is None:
-                continue
-            usdt = SYM_FROM_CL.get(sym)
-            if not usdt:
-                continue
-            try:
-                price = float(val)
-            except Exception:
-                continue
-            if price <= 0:
-                continue
-            if usdt not in live_chainlink:
-                logger.info(f"RTDS first chainlink price {usdt}={price}")
-            live_chainlink[usdt] = price
-            live_chainlink_ts[usdt] = now
-            last_data = now
-            try:
-                tsv = payload.get("timestamp")
-                tsv = float(tsv) / 1000.0 if tsv is not None and float(tsv) > 1e11 else (float(tsv) if tsv is not None else None)
-            except Exception:
-                tsv = None
-            t_wall = time.time()
-            if tsv is None or abs(tsv - t_wall) > 120:
-                tsv = t_wall
-            h_ = cl_hist.setdefault(usdt, deque(maxlen=2400))
-            if not h_ or tsv - h_[-1][0] >= 0.3:
-                h_.append((tsv, price))
+            pb_diag["last"] = time.time()
+            n = handle_polybolt_twap_event(event)
+            if n:
+                last_update = time.monotonic()
+            # Do not let a snapshot alone keep a dead stream alive.
+            if time.monotonic() - last_update > RTDS_DEAD_SEC:
+                raise RuntimeError("no fresh Chainlink TWAP60 updates")
 
 
-async def rtds_loop():
+async def polybolt_loop():
+    delay = 3.0
     while True:
         try:
-            await rtds_session()
+            await polybolt_session()
+            delay = 3.0
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.warning(f"RTDS reconnect in 2s: {e!r}")
-            diag["rtds_reconnects"] += 1
-            diag["last_reconnect"] = repr(e)[:150]
-            diag["last_reconnect_at"] = datetime.now(timezone.utc).isoformat()
-        await asyncio.sleep(2)
+            pb_diag["connected"] = pb_diag["authed"] = False
+            msg = str(e) or repr(e)
+            pb_diag["error"] = msg[:180]
+            pb_diag["reconnects"] += 1
+            diag["polybolt_reconnects"] = pb_diag["reconnects"]
+            diag["last_polybolt_error"] = msg[:150]
+            logger.warning("PolyBolt reconnect in %.0fs: %s", delay, msg[:180])
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 60.0)
 
 
 async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int, window_start: datetime,
@@ -2739,7 +2646,7 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         if final is None:
             final = await fetch_polymarket_close(client, symbol, prev_start_unix, tf)
         if final is None:
-            final = local_twap(symbol, prev_start_unix + tf.seconds) or twap_final_minute(ws.series, tf.seconds) or ws.last_price
+            final = twap_at(symbol, prev_start_unix + tf.seconds, 2.0) or ws.last_price
         open_p = ws.price_to_beat
         if ws.source != "twap60":
             official_open = await fetch_polymarket_open(client, symbol, prev_start_unix, tf)
@@ -2805,20 +2712,16 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         ws.open_final = False                      # nothing is shown or traded until the number is settled
         ws.open_api = pm_open
         ws.open_spot = live_chainlink.get(symbol, price)
-        ws.open_est = local_twap(symbol, start_unix)
+        ws.open_est = None
         if pm_open is not None:
             ws.open_log.append((0.0, pm_open))
             ws.open_changed_at = 0.0
         logger.info(f"[{symbol}/{tf.key}] New window open={open_px:.6f} ({open_src}), settling")
         return True
 
-    # The price to beat = the official Chainlink 60 s TWAP stamped at the window start (Polymarket's rule). Priority:
-    #   1) twap60  : the official TWAP tick itself (exact, as on the market page), taken as soon as it is there;
-    #   2) twap≈   : our own mean of the Chainlink ticks in [start-60, start) if the official tick did not arrive in OPEN_TWAP_WAIT s
-    #                (not treated as exact), upgraded to 1) when the official tick shows up;
-    #   3) polymarket : the value of the crypto-price endpoint, only if neither of the above exists (it is NOT used when a TWAP is known:
-    #                it has been seen to differ from the page).
-    # Nothing is shown or traded before a number is chosen; Polymarket's endpoint is still polled to be compared in /api/open_debug.
+    # The price to beat is Polymarket's official Chainlink 60 s TWAP at the window start.
+    # If that exact TWAP update is not received, wait for the Polymarket open endpoint;
+    # never manufacture a replacement by averaging already-smoothed TWAP values.
     since = (datetime.now(timezone.utc) - window_start).total_seconds()
     mono_ = time.monotonic()
     need_api = ws.source != "twap60" or (ws.open_api is None and since >= 20)
@@ -2836,13 +2739,9 @@ async def process_symbol(client: httpx.AsyncClient, symbol: str, start_unix: int
         if tw_ is not None:
             ws.open_twap = tw_
             pick = (tw_, "twap60", True, since >= OPEN_TWAP_SETTLE_SEC)
-        elif ws.source != "twap60" and since >= OPEN_TWAP_WAIT:
-            est_ = ws.open_est or local_twap(symbol, start_unix)
-            if est_:
-                pick = (est_, "twap≈", False, True)
-            elif ws.open_api is not None:
-                pick = (ws.open_api, "polymarket", True,
-                        since >= OPEN_SETTLE_SEC and since - (ws.open_changed_at or 0.0) >= OPEN_STABLE_SEC)
+        elif ws.source != "twap60" and since >= OPEN_TWAP_WAIT and ws.open_api is not None:
+            pick = (ws.open_api, "polymarket", True,
+                    since >= OPEN_SETTLE_SEC and since - (ws.open_changed_at or 0.0) >= OPEN_STABLE_SEC)
         if pick is not None:
             val_, src_, exact_, final_ = pick
             if ws.source != src_ or ws.price_to_beat != val_:
@@ -3153,7 +3052,7 @@ async def health(request):
     now = time.monotonic()
     return JSONResponse({"ok": True, "chainlink": list(live_chainlink.keys()),
                          "paused": [s.replace("USDT", "") for s, w in state.items() if w.last_error],
-                         "rtds": diag,
+                         "rtds": {"retired": True, **diag},
                          "twap": {"msgs": twap_diag["msgs"], "age": (round(time.time() - twap_diag["last"], 1) if twap_diag["last"] else None),
                                   "coins": sorted(c.replace("USDT", "") for c in twap_diag["symbols"])},
                          "polybolt": {k: (round(time.time() - v, 1) if k == "last" and v else v) for k, v in pb_diag.items()},
@@ -3843,11 +3742,12 @@ async def dashboard(request):
 
 
 async def on_startup():
-    spawn(supervise("rtds", rtds_loop))
-    if QUOTES_ON:
-        spawn(supervise("quotes", quotes_loop))
     if POLYBOLT_ON:
         spawn(supervise("polybolt", polybolt_loop))
+    else:
+        logger.error("Chainlink feed disabled: set POLYMARKET_PRIVATE_KEY and CHAINLINK_API_KEY in Render Environment")
+    if QUOTES_ON:
+        spawn(supervise("quotes", quotes_loop))
     if REF_ON:
         spawn(supervise("ref", ref_loop))
     if FC_ON:
@@ -3856,7 +3756,7 @@ async def on_startup():
     if ENABLE_15M:
         spawn(supervise("price15", lambda: price_loop(TF15)))
     spawn(keepalive_loop())
-    logger.info("RTDS + price loops started")
+    logger.info("PolyBolt TWAP60 + price loops started")
 
 
 _cid_cache: Dict[str, tuple] = {}
