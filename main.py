@@ -2454,17 +2454,16 @@ diag: dict = {"rtds_reconnects": 0, "last_reconnect": "", "last_reconnect_at": N
 PB_KEY = (os.getenv("POLYMARKET_API_KEY") or os.getenv("CLOB_API_KEY") or "").strip()
 PB_SECRET = (os.getenv("POLYMARKET_API_SECRET") or os.getenv("CLOB_API_SECRET") or "").strip()
 PB_PASS = (os.getenv("POLYMARKET_API_PASSPHRASE") or os.getenv("POLYMARKET_PASSPHRASE") or os.getenv("CLOB_API_PASSPHRASE") or "").strip()
-CHAINLINK_API_KEY = (os.getenv("CHAINLINK_API_KEY") or "").strip()
+CHAINLINK_API_KEY = (os.getenv("CHAINLINK_API_KEY") or "").strip()  # not used by PolyBolt auth; kept only for display in /health
 PB_MISSING_ENV = [name for name, value in (
     ("POLYMARKET_API_KEY", PB_KEY),
     ("POLYMARKET_API_SECRET", PB_SECRET),
     ("POLYMARKET_API_PASSPHRASE", PB_PASS),
-    ("CHAINLINK_API_KEY", CHAINLINK_API_KEY),
 ) if not value]
 POLYBOLT_ON = not PB_MISSING_ENV
 PB_URL = os.getenv("POLYBOLT_URL", "wss://ws-live-v2.polymarket.com/ws")
 pb_diag = {"on": POLYBOLT_ON, "connected": False, "authed": False, "msgs": 0, "twap_msgs": 0, "spot_msgs": 0, "last": 0.0, "error": None, "reconnects": 0}
-PB_SPOT_COINS = {"BTC", "ETH", "SOL", "XRP", "DOGE", "BNB"}      # price.crypto has no HYPE; its TWAP channel has all seven
+PB_SPOT_COINS = {"BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE"}  # all seven supported symbols
 
 
 def _pb_scrub(text: str) -> str:
@@ -2477,12 +2476,14 @@ def _pb_scrub(text: str) -> str:
 async def polybolt_session():
     async with websockets.connect(PB_URL, open_timeout=10, close_timeout=5) as ws:
         pb_diag["connected"] = True
-        # Chainlink-served PolyBolt channels require the Chainlink API key as a
-        # top-level auth field in addition to the CLOB API credentials.
+        # Official PolyBolt auth message: only the CLOB API credentials, nested
+        # under "auth". No separate chainlink_api_key field exists in the real
+        # protocol (docs.polymarket.com/api-reference/live-data/overview) - an
+        # earlier version of this code was sending one, which the server
+        # rejected as an invalid auth payload.
         await ws.send(json.dumps({
             "op": "auth", "rid": "a1",
             "auth": {"apiKey": PB_KEY, "secret": PB_SECRET, "passphrase": PB_PASS},
-            "chainlink_api_key": CHAINLINK_API_KEY,
         }))
         authed = False
         deadline = time.monotonic() + 15
@@ -2497,7 +2498,7 @@ async def polybolt_session():
         subs = []
         for usdt_ in SYMBOLS:
             coin = usdt_.replace("USDT", "").lower()
-            subs.append({"channel": "price.crypto.twap", "filter": {"symbol": coin + "usd", "window_seconds": 60}})
+            subs.append({"channel": "price.crypto.twap", "filter": {"symbol": coin + "usd", "window_seconds": 60, "provider": "chainlink"}})
             if coin.upper() in PB_SPOT_COINS:
                 subs.append({"channel": "price.crypto", "filter": {"symbol": coin + "usd", "provider": "chainlink"}})
         await ws.send(json.dumps({"op": "subscribe", "rid": "s1", "subscriptions": subs[:64]}))
@@ -2519,6 +2520,11 @@ async def polybolt_session():
                 if op == "error":
                     pb_diag["error"] = _pb_scrub(str(m_.get("code") or m_)[:120])
                     logger.warning(f"PolyBolt error: {pb_diag['error']}")
+                elif op == "subscribed":
+                    logger.info("PolyBolt subscription accepted: channel=%s provider=%s rid=%s",
+                                m_.get("channel"), m_.get("provider"), m_.get("rid"))
+                elif op == "authed":
+                    logger.info("PolyBolt authentication accepted")
                 continue
             ch = m_.get("channel")
             payload = m_.get("payload") or {}
